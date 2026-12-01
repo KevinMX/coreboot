@@ -564,6 +564,12 @@ static void efi_test_prefer_added_over_transition(void **state)
 	ret = efi_fv_get_option(&flash_rdev_rw, &EficorebootNvDataGuid, name, value, &size);
 	assert_int_equal(ret, CB_SUCCESS);
 	assert_string_equal((const char *)value, "is awesome");
+
+	/* The next update must not leave an older fallback behind. */
+	ret = efi_fv_set_option(&flash_rdev_rw, &EficorebootNvDataGuid, name,
+				"updated", sizeof("updated"));
+	assert_int_equal(ret, CB_SUCCESS);
+	assert_int_equal(old_header->State, VAR_DELETED & VAR_IN_DELETED_TRANSITION & VAR_ADDED);
 }
 
 static void efi_test_accept_full_store(void **state)

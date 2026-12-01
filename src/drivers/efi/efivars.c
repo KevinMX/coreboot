@@ -476,6 +476,8 @@ struct efi_find_compare_args {
 	uint32_t size;
 	void *data;
 	uint32_t attributes;
+	struct region_device transition;
+	bool have_transition;
 	bool match;
 };
 
@@ -493,6 +495,11 @@ enum cb_err find_and_compare(struct region_device *rdev, VARIABLE_HEADER *hdr, s
 		return ret;
 
 	*stop = true;
+	if (hdr->State == (VAR_IN_DELETED_TRANSITION & VAR_ADDED)) {
+		fa->transition = *rdev;
+		fa->have_transition = true;
+	}
+
 	/* This writer cannot update authenticated or other special variables. */
 	if (hdr->Attributes & ~VARIABLE_ATTRIBUTE_NV_BS_RT)
 		return CB_ERR_NOT_IMPLEMENTED;
@@ -941,6 +948,7 @@ enum cb_err efi_fv_set_option(const struct region_device *rdev,
 	args.name = name;
 	args.size = size;
 	args.match = false;
+	args.have_transition = false;
 	args.data = data;
 	args.attributes = VARIABLE_ATTRIBUTE_NV_BS_RT;
 
@@ -957,6 +965,16 @@ enum cb_err efi_fv_set_option(const struct region_device *rdev,
 			return CB_SUCCESS;
 
 		rdev_old = store_rdev;
+
+		/* Retire a stale fallback before putting the current record in transition. */
+		if (args.have_transition &&
+		    region_device_offset(&args.transition) != region_device_offset(&rdev_old)) {
+			hdr.State = VAR_DELETED & VAR_IN_DELETED_TRANSITION & VAR_ADDED;
+			if (rdev_writeat(&args.transition, &hdr.State,
+					 offsetof(VARIABLE_HEADER, State), sizeof(hdr.State)) !=
+			    sizeof(hdr.State))
+				return CB_EFI_ACCESS_ERROR;
+		}
 
 		/* Mark as to be deleted */
 		hdr.State = VAR_IN_DELETED_TRANSITION & VAR_ADDED;
