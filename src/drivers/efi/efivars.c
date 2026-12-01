@@ -798,15 +798,10 @@ static enum cb_err variable_write_sizes(const struct region_device *rdev, const 
 
 static enum cb_err write_auth_hdr(struct region_device *rdev, const EFI_GUID *guid,
 				  const char *name, void *data, size_t size,
-				  uint32_t attributes)
+				  uint32_t attributes, size_t name_size)
 {
 	AUTHENTICATED_VARIABLE_HEADER auth_hdr;
-	size_t name_size;
 	enum cb_err ret;
-
-	ret = variable_write_sizes(rdev, name, sizeof(auth_hdr), size, &name_size);
-	if (ret != CB_SUCCESS)
-		return ret;
 
 	/* Sanity check. flash must be blank */
 	if (rdev_readat(rdev, &auth_hdr, 0, sizeof(auth_hdr)) != sizeof(auth_hdr))
@@ -860,15 +855,10 @@ static enum cb_err write_hdr(struct region_device *rdev, const EFI_GUID *guid,
 			     const char *name,
 			     void *data,
 			     size_t size,
-			     uint32_t attributes)
+			     uint32_t attributes, size_t name_size)
 {
 	VARIABLE_HEADER hdr;
-	size_t name_size;
 	enum cb_err ret;
-
-	ret = variable_write_sizes(rdev, name, sizeof(hdr), size, &name_size);
-	if (ret != CB_SUCCESS)
-		return ret;
 
 	/* Sanity check. flash must be blank */
 	if (rdev_readat(rdev, &hdr, 0, sizeof(hdr)) != sizeof(hdr))
@@ -931,6 +921,7 @@ enum cb_err efi_fv_set_option(const struct region_device *rdev,
 			      uint32_t size)
 {
 	struct region_device rdev_old;
+	size_t name_size;
 	struct region_device store_rdev = *rdev;
 	struct efi_find_compare_args args;
 	bool found_existing;
@@ -965,7 +956,22 @@ enum cb_err efi_fv_set_option(const struct region_device *rdev,
 			return CB_SUCCESS;
 
 		rdev_old = store_rdev;
+	}
 
+	/* Walk to end of variable store */
+	ret = walk_variables(&store_rdev, auth_format, noop, NULL, &full, CHECK_UNUSED_ALL);
+	if (ret != CB_EFI_OPTION_NOT_FOUND)
+		return ret;
+	if (full)
+		return CB_EFI_STORE_FULL;
+
+	/* Check the aligned replacement before changing either old record. */
+	size_t header_size = auth_format ? sizeof(AUTHENTICATED_VARIABLE_HEADER) : sizeof(hdr);
+	ret = variable_write_sizes(&store_rdev, name, header_size, size, &name_size);
+	if (ret != CB_SUCCESS)
+		return ret;
+
+	if (found_existing) {
 		/* Retire a stale fallback before putting the current record in transition. */
 		if (args.have_transition &&
 		    region_device_offset(&args.transition) != region_device_offset(&rdev_old)) {
@@ -978,17 +984,10 @@ enum cb_err efi_fv_set_option(const struct region_device *rdev,
 
 		/* Mark as to be deleted */
 		hdr.State = VAR_IN_DELETED_TRANSITION & VAR_ADDED;
-		if (rdev_writeat(&store_rdev, &hdr.State, offsetof(VARIABLE_HEADER, State),
+		if (rdev_writeat(&rdev_old, &hdr.State, offsetof(VARIABLE_HEADER, State),
 			sizeof(hdr.State)) != sizeof(hdr.State))
 			return CB_EFI_ACCESS_ERROR;
 	}
-
-	/* Walk to end of variable store */
-	ret = walk_variables(&store_rdev, auth_format, noop, NULL, &full, CHECK_UNUSED_ALL);
-	if (ret != CB_EFI_OPTION_NOT_FOUND)
-		return ret;
-	if (full)
-		return CB_EFI_STORE_FULL;
 
 	/* Now append new variable:
 	 * 1. Write the header without State field.
@@ -998,9 +997,9 @@ enum cb_err efi_fv_set_option(const struct region_device *rdev,
 	 */
 
 	if (auth_format)
-		ret = write_auth_hdr(&store_rdev, guid, name, data, size, args.attributes);
+		ret = write_auth_hdr(&store_rdev, guid, name, data, size, args.attributes, name_size);
 	else
-		ret = write_hdr(&store_rdev, guid, name, data, size, args.attributes);
+		ret = write_hdr(&store_rdev, guid, name, data, size, args.attributes, name_size);
 	if (ret != CB_SUCCESS)
 		return ret;
 

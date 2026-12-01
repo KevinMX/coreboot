@@ -596,6 +596,15 @@ static void efi_test_accept_full_store(void **state)
 	ret = efi_fv_set_option(&flash_rdev_rw, &EficorebootNvDataGuid, "new",
 		value, size);
 	assert_int_equal(ret, CB_EFI_STORE_FULL);
+
+	/* An update must leave the committed value intact even with a short tail. */
+	for (size_t tail = 0; tail <= sizeof(*variable_header); tail++) {
+		store_header->Size = sizeof(*store_header) + variable_size + tail;
+		ret = efi_fv_set_option(&flash_rdev_rw, &EficorebootNvDataGuid, name,
+					"changed", sizeof("changed"));
+		assert_int_equal(ret, CB_EFI_STORE_FULL);
+		assert_int_equal(variable_header->State, VAR_ADDED);
+	}
 }
 
 static void efi_test_reject_empty_variable_region(void **state)
