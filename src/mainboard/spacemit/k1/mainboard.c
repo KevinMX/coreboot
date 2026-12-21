@@ -77,13 +77,13 @@ static int transfer_byte(uint32_t flags, uint8_t tx, uint8_t *rx)
 	return 0;
 }
 
-static int read_eeprom(uint8_t data[EEPROM_SIZE])
+static const char *read_eeprom(uint8_t data[EEPROM_SIZE])
 {
 	const uint32_t clock = read32(TWSI2_CLOCK);
 	const uint32_t scl = read32(TWSI2_SCL);
 	const uint32_t sda = read32(TWSI2_SDA);
 	uint32_t enable = (clock & ~(CLOCK_MUX | TWSI_RESET)) | BUS_CLOCK | FUNC_CLOCK;
-	int ret = -1;
+	const char *error = "TWSI2 clock";
 
 	/* The SRAM loader enables the pin controller and the PLL1 / 78 output. */
 	clrsetbits32(TWSI2_SCL, PAD_MUX, PAD_TWSI2);
@@ -104,22 +104,30 @@ static int read_eeprom(uint8_t data[EEPROM_SIZE])
 	clrsetbits32(ILCR, 0x1ff, 154);
 	write32(ICR, MASTER);
 
+	error = "TWSI2 busy";
+	if (!wait_us(1000, !(read32(ISR) & BUSY) && (read32(IBMR) & LINES_HIGH) == LINES_HIGH))
+		goto reset;
+
 	/* Set the byte pointer and issue a repeated START without a data write. */
-	if (!wait_us(1000, !(read32(ISR) & BUSY) && (read32(IBMR) & LINES_HIGH) == LINES_HIGH) ||
-	    transfer_byte(START, EEPROM_ADDR << 1, NULL) ||
+	error = "TWSI2 address";
+	if (transfer_byte(START, EEPROM_ADDR << 1, NULL) ||
 	    transfer_byte(0, 0, NULL) ||
 	    transfer_byte(START, (EEPROM_ADDR << 1) | 1, NULL))
 		goto reset;
 
+	error = "TWSI2 data";
 	for (size_t i = 0; i < EEPROM_SIZE; i++) {
 		uint32_t flags = i + 1 == EEPROM_SIZE ? NACK | STOP : 0;
 
 		if (transfer_byte(flags, 0, &data[i]))
 			goto reset;
 	}
+	error = "TWSI2 STOP";
 	if (wait_us(1000, (read32(ISR) & (STOP_DETECTED | BUSY | ERRORS)) == STOP_DETECTED))
-		ret = 0;
+		error = NULL;
 reset:
+	if (error)
+		printk(BIOS_DEBUG, "K1: TWSI2 ISR=%#x IBMR=%#x\n", read32(ISR), read32(IBMR));
 	write32(ICR, UNIT_RESET);
 	udelay(10);
 	write32(ICR, 0);
@@ -127,7 +135,7 @@ restore:
 	write32(TWSI2_CLOCK, clock);
 	write32(TWSI2_SCL, scl);
 	write32(TWSI2_SDA, sda);
-	return ret;
+	return error;
 }
 
 static bool valid_mac(const uint8_t *mac, size_t len)
@@ -159,33 +167,36 @@ struct board_info {
 /* The FDT keeps property values by reference until it is flattened. */
 static uint8_t mac[ETH_PORTS][MAC_LEN];
 
-static bool parse_eeprom(const uint8_t data[EEPROM_SIZE], struct board_info *info)
+static const char *parse_eeprom(const uint8_t data[EEPROM_SIZE], struct board_info *info)
 {
 	size_t end = TLV_HEADER_SIZE + read_be16(data + 9);
 	bool seen_base = false, seen_count = false;
 
+	*info = (struct board_info){ 0 };
+
 	if (memcmp(data, "TlvInfo", 8) || data[8] != 1 ||
 	    end < TLV_HEADER_SIZE + 6 || end > EEPROM_SIZE)
-		return false;
+		return "invalid TLV header";
 
 	/* The checksum covers the final CRC TLV's type and length too. */
-	if (data[end - 6] != TLV_CRC32 || data[end - 5] != 4 ||
-	    onie_crc32(data, end - 4) != read_be32(data + end - 4))
-		return false;
+	if (data[end - 6] != TLV_CRC32 || data[end - 5] != 4)
+		return "missing CRC TLV";
+	if (onie_crc32(data, end - 4) != read_be32(data + end - 4))
+		return "CRC mismatch";
 
 	end -= 6;
 	for (size_t pos = TLV_HEADER_SIZE; pos < end; ) {
 		if (end - pos < 2)
-			return false;
+			return "truncated TLV";
 		uint8_t type = data[pos++];
 		uint8_t len = data[pos++];
 
 		if (!type || type == 0xff || type == TLV_CRC32 || len > end - pos)
-			return false;
+			return "invalid TLV";
 		switch (type) {
 		case TLV_PRODUCT:
 			if (info->product || !len)
-				return false;
+				return "invalid product TLV";
 			info->product = data + pos;
 			info->product_len = len;
 			break;
@@ -204,7 +215,21 @@ static bool parse_eeprom(const uint8_t data[EEPROM_SIZE], struct board_info *inf
 		pos += len;
 	}
 
-	return info->product != NULL;
+	return info->product ? NULL : "missing product TLV";
+}
+
+static bool read_board_info(uint8_t data[EEPROM_SIZE], struct board_info *info)
+{
+	for (int attempt = 0; attempt < 2; attempt++) {
+		const char *error = read_eeprom(data);
+
+		if (!error)
+			error = parse_eeprom(data, info);
+		if (!error)
+			return true;
+		printk(BIOS_WARNING, "K1: EEPROM attempt %d: %s\n", attempt + 1, error);
+	}
+	return false;
 }
 
 #define BPI_F3_DTB "k1-bananapi-f3.dtb"
@@ -278,14 +303,15 @@ static int fixup_ethernet(struct device_tree_fixup *fixup, struct device_tree *t
 static void prepare_fdt(void *unused)
 {
 	static struct device_tree_fixup ethernet = { .fixup = fixup_ethernet };
-	struct board_info info = { 0 };
+	struct board_info info;
 	uint8_t data[EEPROM_SIZE];
 	const char *name = BPI_F3_DTB;
 	struct fdt_header *fdt;
 	size_t size;
 
-	if (read_eeprom(data) || !parse_eeprom(data, &info)) {
-		printk(BIOS_WARNING, "K1: No valid board EEPROM, using %s\n", name);
+	if (!read_board_info(data, &info)) {
+		printk(BIOS_WARNING, "K1: Board information unavailable after two attempts, using %s\n",
+		       name);
 	} else {
 		name = board_dtb(&info);
 		if (!name)
