@@ -32,6 +32,7 @@
 #define NACK			BIT(2)
 #define TRANSFER		BIT(3)
 #define UNIT_RESET		BIT(10)
+#define BUS_RESET		BIT(11)
 #define MASTER			(BIT(13) | BIT(14) | BIT(21) | BIT(26))
 #define ISR			TWSI2_REG(0x04)
 #define NO_ACK			BIT(14)
@@ -45,9 +46,12 @@
 #define ILCR			TWSI2_REG(0x10)
 #define IWCR			TWSI2_REG(0x14)
 #define IRCR			TWSI2_REG(0x18)
+#define RESET_CYCLES		0xf
 #define BYPASS_SDA_GLITCH_FIX	BIT(7)
 #define IBMR			TWSI2_REG(0x1c)
-#define LINES_HIGH		(BIT(0) | BIT(1))
+#define SDA_HIGH		BIT(0)
+#define SCL_HIGH		BIT(1)
+#define LINES_HIGH		(SDA_HIGH | SCL_HIGH)
 #define EEPROM_ADDR		0x50
 #define EEPROM_SIZE		256
 #define TLV_HEADER_SIZE		11
@@ -77,7 +81,17 @@ static int transfer_byte(uint32_t flags, uint8_t tx, uint8_t *rx)
 	return 0;
 }
 
-static const char *read_eeprom(uint8_t data[EEPROM_SIZE])
+/* A reset during a read can leave the EEPROM driving SDA. */
+static void release_sda(void)
+{
+	for (int i = 0; i < 9 && (read32(IBMR) & LINES_HIGH) == SCL_HIGH; i++) {
+		clrsetbits32(IRCR, RESET_CYCLES, 1);
+		write32(ICR, BUS_RESET);
+		udelay(20);
+	}
+}
+
+static const char *read_eeprom(uint8_t data[EEPROM_SIZE], bool retry)
 {
 	const uint32_t clock = read32(TWSI2_CLOCK);
 	const uint32_t scl = read32(TWSI2_SCL);
@@ -98,6 +112,8 @@ static const char *read_eeprom(uint8_t data[EEPROM_SIZE])
 	write32(ICR, UNIT_RESET);
 	udelay(10);
 	write32(ICR, 0);
+	if (retry)
+		release_sda();
 	setbits32(IRCR, BYPASS_SDA_GLITCH_FIX);
 	/* Standard mode, SCL = (2457.6 MHz / 78) / (2 * 154 + 8). */
 	write32(IWCR, 10 | (1 << 5) | (5 << 10));
@@ -221,7 +237,7 @@ static const char *parse_eeprom(const uint8_t data[EEPROM_SIZE], struct board_in
 static bool read_board_info(uint8_t data[EEPROM_SIZE], struct board_info *info)
 {
 	for (int attempt = 0; attempt < 2; attempt++) {
-		const char *error = read_eeprom(data);
+		const char *error = read_eeprom(data, attempt != 0);
 
 		if (!error)
 			error = parse_eeprom(data, info);
